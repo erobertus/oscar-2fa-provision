@@ -224,6 +224,67 @@ Useful flags:
 - `--dry-run` — render the PDF but skip the DB update and email.
 - `--no-email` — write the PDF and update the DB, but skip email.
 - `-s on|off` — override `SSH_ENABLED` for one run.
+- `--version` — print the semantic version and exit (callers use this
+  for feature detection; set `VERBOSE=0` for clean wrapper output).
+
+## Non-interactive invocation
+
+These flags let a calling script — primarily
+[`provider-onboarding`](https://github.com/erobertus/provider-onboarding),
+which runs this tool as an optional phase after creating a provider —
+skip the search step while keeping the person summary and confirmation
+prompt on the operator's terminal:
+
+- `--provider-no N` — skip the last-name search and select the person
+  owning this `provider_no`. Normal grouping still applies: if the row
+  shares a non-empty `practitionerNo` with sibling offices, the whole
+  multi-office person is selected and every account gets the same
+  secret. The usual filter (`1 <= provider_no < 100000`, active status)
+  applies; no match exits with code 4.
+- `--if-enabled skip|replace|ask` — what to do when the person already
+  has 2FA enabled on any account. `ask` (default) is the usual REPLACE
+  warning prompt; `replace` proceeds with the replacement; `skip`
+  prints a note and exits 3 without touching anything. Pass `skip`
+  when an existing secret must be preserved (e.g. provider-onboarding's
+  "existing doctor moving" mode copies the working secret to the new
+  account — replacing it would invalidate the doctor's authenticator).
+- `--yes` — assume "yes" at the provision confirmation. Requires
+  `--provider-no`; combine with `--if-enabled skip|replace` so no
+  prompt can appear (with `ask`, an already-enabled person still
+  prompts — a destructive replace always needs an explicit answer).
+- `--summary-file PATH` — after successful provisioning, append
+  shell-sourceable lines to `PATH` so the caller can report the
+  outcome without parsing human-oriented output. The secret is never
+  written:
+
+  ```sh
+  TFA_UPDATED_ROWS=6
+  TFA_EMAIL_SENT_TO='user@example.com'
+  TFA_WEBDAV_COPY='https://cloud.example.com/remote.php/dav/files/admin/2FA/...'
+  TFA_DRY_RUN=0
+  ```
+
+### Exit codes
+
+| Code | Meaning |
+| --- | --- |
+| `0` | provisioned successfully |
+| `1` | refused / precondition failed (e.g. no delivery channel configured) |
+| `2` | database connection failure |
+| `3` | skipped: 2FA already enabled (`--if-enabled skip`) |
+| `4` | no active provider matches `--provider-no` |
+| `130` | cancelled at a prompt (or Ctrl-C) |
+
+(Argparse usage errors — an unknown flag or bad value — also exit `2`,
+per Unix convention. Feature-detect with `--version`, not by probing
+flags.)
+
+Example — fully unattended run from an orchestrator:
+
+```sh
+oscar-2fa-provision --provider-no 1234 --if-enabled skip --yes \
+                    --summary-file /tmp/onboard.$$/2fa.env
+```
 
 ## Re-issuance (lost phone, etc.)
 
