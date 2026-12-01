@@ -1,7 +1,7 @@
 """Interactive 2FA provisioning for OSCAR EMR.
 
 Workflow:
-    1. Prompt for last-name search.
+    1. Prompt for last-name search (or select directly via --provider-no).
     2. Show matching person(s); prompt to pick one if multiple.
     3. Show their account(s) and current 2FA status; confirm before writing.
     4. Generate a fresh secret and update all of their security rows in
@@ -11,7 +11,9 @@ Workflow:
        Nextcloud (if a directory is configured).
     7. Append a row to the audit log.
 
-Exits non-zero on any error so cron / shell wrappers can detect failure.
+Exits with distinct codes (see EXIT_CODES_HELP / --help) so shell
+callers — notably provider-onboarding's optional 2FA phase — can tell
+success, refusal, DB failure, skip, not-found, and cancellation apart.
 """
 
 from __future__ import annotations
@@ -30,10 +32,35 @@ from audit import write_event
 from db_connection import connect_to_database
 from distribute import save_pdf, send_email, upload_webdav
 from document import DocumentContext, render_html, render_pdf_bytes, render_plain_text
-from provider import Person, search_by_lastname
+from provider import Person, find_by_provider_no, search_by_lastname
 from qr import render_qr_png_bytes
 from sql_const import BEGIN_TRAN, COMMIT_TRAN, ROLLBACK_TRAN, SQL_UPDATE_2FA
 from totp import build_otpauth_uri, generate_secret
+
+
+# Semantic version. The provider-onboarding orchestrator feature-detects
+# the non-interactive flags via --version, so bump this whenever the CLI
+# surface or an exit code changes.
+__version__ = "1.1.0"
+
+# Exit codes — documented in --help and README, relied on by the bash
+# caller (provider-onboarding phase 6). Keep stable.
+EXIT_OK = 0           # provisioned successfully
+EXIT_REFUSED = 1      # refused / precondition failed (e.g. no delivery channel)
+EXIT_DB_FAILURE = 2   # database connection failure
+EXIT_SKIPPED = 3      # 2FA already enabled and --if-enabled skip
+EXIT_NOT_FOUND = 4    # no active provider matches --provider-no
+EXIT_CANCELLED = 130  # operator cancelled at a prompt (or Ctrl-C)
+
+EXIT_CODES_HELP = """\
+exit codes:
+  0    provisioned successfully
+  1    refused / precondition failed (e.g. no delivery channel configured)
+  2    database connection failure
+  3    skipped: 2FA already enabled (--if-enabled skip)
+  4    no active provider matches --provider-no
+  130  cancelled at a prompt (or Ctrl-C)
+"""
 
 
 # ---------------------------------------------------------------------------
@@ -240,11 +267,46 @@ def build_documents(person: Person, secret: str):
 
 
 # ---------------------------------------------------------------------------
+# Machine-readable summary (for the provider-onboarding orchestrator)
+# ---------------------------------------------------------------------------
+def write_summary_file(
+    path: str, updated: int, email_sent_to: str, webdav_copy: str, dry_run: bool
+) -> None:
+    """Append shell-sourceable KEY=VALUE lines describing the outcome.
+
+    Never writes the secret, or anything that could reconstruct it.
+    """
+
+    def _q(value: str) -> str:
+        # POSIX single-quoting: close, escaped quote, reopen.
+        return "'" + str(value).replace("'", "'\\''") + "'"
+
+    lines = [
+        f"TFA_UPDATED_ROWS={updated}",
+        f"TFA_EMAIL_SENT_TO={_q(email_sent_to)}",
+        f"TFA_WEBDAV_COPY={_q(webdav_copy)}",
+        f"TFA_DRY_RUN={1 if dry_run else 0}",
+    ]
+    with open(path, "a", encoding="utf-8") as fh:
+        fh.write("\n".join(lines) + "\n")
+
+
+# ---------------------------------------------------------------------------
 # Top-level run
 # ---------------------------------------------------------------------------
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Interactively provision OSCAR EMR 2FA for a user.",
+        description=(
+            "Provision OSCAR EMR 2FA for a user — interactively, or "
+            "non-interactively via --provider-no."
+        ),
+        epilog=EXIT_CODES_HELP,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"oscar-2fa-provision {__version__}",
     )
     parser.add_argument(
         "--dry-run",
@@ -261,7 +323,49 @@ def main() -> int:
         action="store_true",
         help="Skip sending the email even if SMTP and recipient are configured.",
     )
+    parser.add_argument(
+        "--provider-no",
+        type=int,
+        metavar="N",
+        help=(
+            "Skip the interactive search and select the person owning this "
+            "provider_no (multi-office practitionerNo grouping still "
+            "applies). Exits 4 if no active provider matches."
+        ),
+    )
+    parser.add_argument(
+        "--if-enabled",
+        choices=["skip", "replace", "ask"],
+        default="ask",
+        help=(
+            "What to do when the person already has 2FA enabled on any "
+            "account: 'ask' (default) shows the REPLACE warning and prompts; "
+            "'replace' proceeds with the replacement; 'skip' prints a note "
+            "and exits 3 without touching anything."
+        ),
+    )
+    parser.add_argument(
+        "--yes",
+        action="store_true",
+        help=(
+            "Assume 'yes' at the provision confirmation. Requires "
+            "--provider-no; combine with --if-enabled skip|replace so no "
+            "prompt can appear (with 'ask', an already-enabled person still "
+            "prompts)."
+        ),
+    )
+    parser.add_argument(
+        "--summary-file",
+        metavar="PATH",
+        help=(
+            "After successful provisioning, append shell-sourceable "
+            "TFA_* KEY=VALUE lines to this file (never the secret)."
+        ),
+    )
     args = parser.parse_args()
+
+    if args.yes and args.provider_no is None:
+        parser.error("--yes requires --provider-no")
 
     # Resolve effective SSH mode
     use_ssh = cfg.SSH_ENABLED
@@ -287,17 +391,36 @@ def main() -> int:
     connection, tunnel = connect_to_database(use_ssh, db_config)
     if connection is None:
         term.say_err("Could not connect to the database. See messages above.")
-        return 2
+        return EXIT_DB_FAILURE
 
     try:
-        # Step 1: search & select
-        person = search_and_select(connection)
-        if person is None:
-            term.say_dim("Cancelled.")
-            return 0
+        # Step 1: select — directly by --provider-no, or interactively.
+        if args.provider_no is not None:
+            person = find_by_provider_no(connection, str(args.provider_no))
+            if person is None:
+                term.say_err(
+                    f"No active provider matches provider_no "
+                    f"{args.provider_no} (inactive, out of range, or no "
+                    f"security row)."
+                )
+                return EXIT_NOT_FOUND
+        else:
+            person = search_and_select(connection)
+            if person is None:
+                term.say_dim("Cancelled.")
+                return EXIT_CANCELLED
 
         # Step 2: show the picture
         show_person(person)
+
+        # --if-enabled skip short-circuits before the delivery-channel
+        # check: nothing will be written, so no channel is needed.
+        if person.any_2fa_enabled() and args.if_enabled == "skip":
+            term.say_warn(
+                "  2FA is already enabled for this person — skipping "
+                "(--if-enabled skip). Nothing changed."
+            )
+            return EXIT_SKIPPED
 
         # Which delivery channels can carry the instruction document?
         can_email = (
@@ -332,7 +455,7 @@ def main() -> int:
                 "NEXTCLOUD_DIR is set."
             )
             term.say_err("  Refusing to provision. Configure at least one channel.")
-            return 1
+            return EXIT_REFUSED
 
         # Step 3: confirmation
         if person.any_2fa_enabled():
@@ -347,13 +470,19 @@ def main() -> int:
                 "  current authenticator entry will stop working immediately."
             )
             print()
-            if not _yn("  Replace the existing secret?", default=False):
+            if args.if_enabled == "replace" and args.yes:
+                term.say_dim(
+                    "  --if-enabled replace --yes: replacing without prompting."
+                )
+            elif not _yn("  Replace the existing secret?", default=False):
                 term.say_dim("Cancelled.")
-                return 0
+                return EXIT_CANCELLED
         else:
-            if not _yn("  Provision 2FA for this user?", default=True):
+            if args.yes:
+                term.say_dim("  --yes: provisioning without prompting.")
+            elif not _yn("  Provision 2FA for this user?", default=True):
                 term.say_dim("Cancelled.")
-                return 0
+                return EXIT_CANCELLED
 
         # Step 4: generate secret + build documents
         term.header("Provisioning")
@@ -470,9 +599,23 @@ def main() -> int:
             dry_run=args.dry_run,
         )
 
+        # Step 8: machine-readable summary for the orchestrator (optional).
+        if args.summary_file:
+            try:
+                write_summary_file(
+                    args.summary_file,
+                    updated=updated,
+                    email_sent_to=email_destination,
+                    webdav_copy=webdav_dest,
+                    dry_run=args.dry_run,
+                )
+                term.say_dim(f"  Summary appended to {args.summary_file}.")
+            except OSError as e:
+                term.say_err(f"  ERROR: could not write summary file: {e}")
+
         print()
         term.say_ok("Done.")
-        return 0
+        return EXIT_OK
 
     finally:
         try:
@@ -484,4 +627,9 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except (KeyboardInterrupt, EOFError):
+        print()
+        term.say_dim("Cancelled.")
+        sys.exit(EXIT_CANCELLED)

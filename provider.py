@@ -167,6 +167,29 @@ def search_by_lastname(connection, last_name_query: str) -> List[Person]:
     return people
 
 
+def find_by_provider_no(connection, provider_no: str) -> Optional[Person]:
+    """Resolve a provider_no directly to a Person, skipping the search step.
+
+    Used for non-interactive invocation (``--provider-no``). The normal
+    grouping rule still applies: when the matched row carries a non-empty
+    practitionerNo, the full multi-office Person is hydrated so every
+    sibling account receives the same secret. The provider-ID range
+    filter and the active-status check apply exactly as in search.
+
+    Returns None when no active in-range provider matches.
+    """
+    person = _fetch_person_by_provider(connection, provider_no)
+    if person is None:
+        return None
+    if person.practitioner_no:
+        grouped = _fetch_person_by_practitioner(
+            connection, person.practitioner_no
+        )
+        if grouped is not None:
+            return grouped
+    return person
+
+
 # ---------------------------------------------------------------------------
 # Hydration
 # ---------------------------------------------------------------------------
