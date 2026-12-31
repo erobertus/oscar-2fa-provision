@@ -15,6 +15,10 @@ grants needed for these specific statements.
 PROVIDER_NO_MIN = 1
 PROVIDER_NO_MAX = 100000   # exclusive upper bound
 
+# Exclusive upper bound when the operator passes --allow-high-ids.
+# provider_no is VARCHAR(6), so 999999 is the largest value it can hold.
+PROVIDER_NO_HARD_MAX = 1000000
+
 _PROVIDER_RANGE_CLAUSE = (
     "CAST(p.provider_no AS SIGNED) >= ? "
     "AND CAST(p.provider_no AS SIGNED) < ?"
@@ -56,7 +60,9 @@ SELECT p.provider_no,
        s.user_name,
        s._EYR_2FAenabled,
        s._EYR_2FASecret,
-       s._EYR_2FAtotp
+       s._EYR_2FAtotp,
+       s.b_LocalLockSet,
+       s.b_RemoteLockSet
   FROM provider p
   LEFT JOIN security s ON s.provider_no = p.provider_no
  WHERE p.practitionerNo = ?
@@ -78,7 +84,9 @@ SELECT p.provider_no,
        s.user_name,
        s._EYR_2FAenabled,
        s._EYR_2FASecret,
-       s._EYR_2FAtotp
+       s._EYR_2FAtotp,
+       s.b_LocalLockSet,
+       s.b_RemoteLockSet
   FROM provider p
   LEFT JOIN security s ON s.provider_no = p.provider_no
  WHERE p.provider_no = ?
@@ -86,7 +94,7 @@ SELECT p.provider_no,
    AND {_PROVIDER_RANGE_CLAUSE}
 """
 
-# Update the four 2FA columns on a single security row.
+# Update the three 2FA columns on a single security row.
 # We only ever update rows whose security_no we already fetched in the
 # step above, so no further filtering is needed.
 SQL_UPDATE_2FA = """\
@@ -95,6 +103,34 @@ UPDATE security
        _EYR_2FASecret  = ?,
        _EYR_2FAtotp    = ?
  WHERE security_no = ?
+"""
+
+# OSCAR compares the PIN (which Oscar_2FA rotates) only when these two flags
+# are 1 — "Pin(local) Enable" and "Pin(remote) Enable" on the user's security
+# record. With them cleared, 2FA looks enabled but is never asked for.
+# `<=>` is the NULL-safe comparison, so a NULL flag counts as cleared. The
+# affected-row count is therefore the number of accounts that needed fixing.
+SQL_ENABLE_PIN_LOCKS = """\
+UPDATE security
+   SET b_LocalLockSet  = 1,
+       b_RemoteLockSet = 1
+ WHERE security_no = ?
+   AND NOT (b_LocalLockSet <=> 1 AND b_RemoteLockSet <=> 1)
+"""
+
+SQL_CHECK_PIN_LOCKS = """\
+SELECT b_LocalLockSet, b_RemoteLockSet
+  FROM security
+ WHERE security_no = ?
+"""
+
+# Matches no row and changes nothing. The server still checks privileges on
+# every column named, so this fails up front if the DB user lacks the grants.
+SQL_PROBE_PIN_LOCK_GRANTS = """\
+UPDATE security
+   SET b_LocalLockSet  = b_LocalLockSet,
+       b_RemoteLockSet = b_RemoteLockSet
+ WHERE security_no = -1
 """
 
 BEGIN_TRAN = "START TRANSACTION"

@@ -12,6 +12,12 @@ import mariadb
 import paramiko
 from sshtunnel import SSHTunnelForwarder
 
+from sql_const import SQL_PROBE_PIN_LOCK_GRANTS
+
+# "SELECT/UPDATE command denied" on a table and on a column.
+_ER_TABLEACCESS_DENIED = 1142
+_ER_COLUMNACCESS_DENIED = 1143
+
 
 def _log(msg: str, verbose: int = 1) -> None:
     if verbose:
@@ -97,3 +103,31 @@ def connect_to_database(
         if tunnel is not None and tunnel.is_active:
             tunnel.close()
         return attempt_direct_connection(config), None
+
+
+def missing_pin_lock_grant(connection) -> Optional[str]:
+    """Check that the DB user may read and set OSCAR's two PIN flags.
+
+    Returns None when it may. Otherwise returns the GRANT statements an
+    administrator has to run, filled in for the account in use.
+    """
+    cur = connection.cursor(buffered=True)
+    try:
+        cur.execute(SQL_PROBE_PIN_LOCK_GRANTS)
+        return None
+    except mariadb.Error as e:
+        if e.errno not in (_ER_TABLEACCESS_DENIED, _ER_COLUMNACCESS_DENIED):
+            raise
+    finally:
+        cur.close()
+
+    cur = connection.cursor(buffered=True)
+    cur.execute("SELECT CURRENT_USER(), DATABASE()")
+    account, database = cur.fetchone()
+    cur.close()
+    user, _, host = account.rpartition("@")
+    columns = "`b_LocalLockSet`, `b_RemoteLockSet`"
+    return (
+        f"GRANT SELECT ({columns}), UPDATE ({columns})\n"
+        f"  ON `{database}`.`security` TO '{user}'@'{host}';"
+    )

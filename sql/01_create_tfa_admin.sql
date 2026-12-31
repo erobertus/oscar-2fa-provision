@@ -8,7 +8,8 @@
 -- The user `tfa_admin` is intentionally narrowly scoped:
 --   * It can SEARCH and DISPLAY enough provider/security data to confirm
 --     the right physical person is being provisioned.
---   * It can UPDATE only the three custom 2FA columns we manage.
+--   * It can UPDATE only the three custom 2FA columns we manage and
+--     OSCAR's two PIN check marks (b_LocalLockSet, b_RemoteLockSet).
 --   * It cannot read or modify passwords, PINs, or any other column.
 --
 -- The PIN rotation script (Oscar_2FA / 2FA_gen.sh) uses a separate user
@@ -25,13 +26,15 @@ GRANT SELECT (provider_no, last_name, first_name, email,
   TO 'tfa_admin'@'localhost';
 
 -- 3) Grants on the security table — read for IDs and 2FA state, update
---    only the three custom 2FA columns this project manages.
+--    only the three custom 2FA columns and the two PIN check marks.
 GRANT SELECT (security_no, user_name, provider_no,
-              `_EYR_2FAenabled`, `_EYR_2FASecret`, `_EYR_2FAtotp`)
+              `_EYR_2FAenabled`, `_EYR_2FASecret`, `_EYR_2FAtotp`,
+              `b_LocalLockSet`, `b_RemoteLockSet`)
   ON `oscar_15`.`security`
   TO 'tfa_admin'@'localhost';
 
-GRANT UPDATE (`_EYR_2FAenabled`, `_EYR_2FASecret`, `_EYR_2FAtotp`)
+GRANT UPDATE (`_EYR_2FAenabled`, `_EYR_2FASecret`, `_EYR_2FAtotp`,
+              `b_LocalLockSet`, `b_RemoteLockSet`)
   ON `oscar_15`.`security`
   TO 'tfa_admin'@'localhost';
 

@@ -84,7 +84,8 @@ for f in main.py audit.py db_config.py db_connection.py distribute.py \
 done
 install -m 755 "$SRC_DIR/$APP.sh" "$PREFIX/$APP.sh"
 install -m 644 "$SRC_DIR/templates/instructions.html" "$PREFIX/templates/"
-install -m 644 "$SRC_DIR/sql/01_create_tfa_admin.sql" "$PREFIX/sql/"
+install -m 644 "$SRC_DIR/sql/01_create_tfa_admin.sql" \
+               "$SRC_DIR/sql/02_grant_pin_locks.sql" "$PREFIX/sql/"
 
 # --- python deps --------------------------------------------------------
 if [ "$MAKE_VENV" = "1" ]; then
@@ -272,4 +273,10 @@ elif [ "$NEW_CONF" = "migrated" ]; then
 else
     echo "Existing config kept: $CONF_FILE"
     echo "Fresh sample for diffing: $CONF_SAMPLE"
+fi
+if [ "$NEW_CONF" != "1" ]; then
+    echo ""
+    echo "Upgrading from before 1.2.0? The DB user needs one more grant:"
+    echo "  $PREFIX/sql/02_grant_pin_locks.sql"
+    echo "Run it once on the OSCAR database as a DB administrator."
 fi
