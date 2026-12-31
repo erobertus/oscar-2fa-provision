@@ -26,7 +26,10 @@ sign-in steps.
 4. Generates a fresh base32 secret (256 bits of entropy).
 5. In a single transaction, sets `_EYR_2FAenabled = 1`,
    `_EYR_2FASecret = <new>`, and `_EYR_2FAtotp = 'sha256'` on every
-   `security` row belonging to that person.
+   `security` row belonging to that person. In the same transaction it
+   turns on OSCAR's two PIN check marks, "Pin(local) Enable" and
+   "Pin(remote) Enable", on every account where one is cleared. Without
+   them OSCAR never asks for the code, even though 2FA looks enabled.
 6. Renders a one-page instruction document **in memory** — same content
    goes to:
    - the user's email (HTML body with inline QR + PDF attachment)
@@ -43,9 +46,11 @@ sign-in steps.
 
 ## What it does *not* do
 
-By design, this tool only touches three columns of the `security`
-table. It does not create users, change passwords, modify PINs (that's
-the rotation script's job), or alter the `provider` table.
+By design, this tool only touches five columns of the `security`
+table: the three `_EYR_2FA*` columns and the two PIN check marks
+(`b_LocalLockSet`, `b_RemoteLockSet`). It does not create users, change
+passwords, modify PINs (that's the rotation script's job), or alter the
+`provider` table.
 
 ## Prerequisites
 
@@ -131,6 +136,9 @@ sudo $EDITOR /etc/oscar-2fa-provision/oscar-2fa-provision.conf
 | `/var/log/oscar-2fa-provision/` | audit log |
 | `/var/lib/oscar-2fa-provision/output/` | generated PDFs |
 
+- **Upgrading from before 1.2.0**: run `sql/02_grant_pin_locks.sql` once
+  on the OSCAR database. Until then the tool stops before changing
+  anything and prints the exact `GRANT` it needs.
 - **Upgrade**: `git pull && sudo ./install.sh` — code and venv are
   refreshed; your existing config is never overwritten (a fresh
   `.conf.sample` is written beside it for diffing).
@@ -223,6 +231,11 @@ Useful flags:
 
 - `--dry-run` — render the PDF but skip the DB update and email.
 - `--no-email` — write the PDF and update the DB, but skip email.
+- `--allow-high-ids` — also accept `provider_no` 100000 and above
+  (support, test and migrated accounts), in the search and with
+  `--provider-no`. They are left out by default. Such an account is
+  always set up on its own, even when it shares a `practitionerNo` with
+  someone else, so the two never end up with the same secret.
 - `-s on|off` — override `SSH_ENABLED` for one run.
 - `--version` — print the semantic version and exit (callers use this
   for feature detection; set `VERBOSE=0` for clean wrapper output).
@@ -240,7 +253,8 @@ prompt on the operator's terminal:
   shares a non-empty `practitionerNo` with sibling offices, the whole
   multi-office person is selected and every account gets the same
   secret. The usual filter (`1 <= provider_no < 100000`, active status)
-  applies; no match exits with code 4.
+  applies, and `--allow-high-ids` lifts its upper limit; no match exits
+  with code 4.
 - `--if-enabled skip|replace|ask` — what to do when the person already
   has 2FA enabled on any account. `ask` (default) is the usual REPLACE
   warning prompt; `replace` proceeds with the replacement; `skip`
@@ -259,6 +273,7 @@ prompt on the operator's terminal:
 
   ```sh
   TFA_UPDATED_ROWS=6
+  TFA_PIN_LOCKS_ENABLED=0
   TFA_EMAIL_SENT_TO='user@example.com'
   TFA_WEBDAV_COPY='https://cloud.example.com/remote.php/dav/files/admin/2FA/...'
   TFA_DRY_RUN=0
@@ -315,6 +330,9 @@ two namespaces visually distinct.
 The `nextcloud_copy` column (name kept for compatibility with existing
 logs) records every remote copy that succeeded: the WebDAV destination
 URL and/or the mount path, `;`-separated when both are configured.
+
+`notes` holds `pin_locks_enabled=N` when the PIN check marks had to be
+turned on for N accounts.
 
 The secret itself is **never** written to the log.
 

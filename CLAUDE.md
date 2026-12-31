@@ -30,7 +30,9 @@ row.
 ## Architectural decisions (locked in — don't re-litigate without cause)
 
 ### Scope
-The project touches **only three columns** on the `security` table:
+The project touches **only five columns** on the `security` table: the
+two PIN check marks `b_LocalLockSet` and `b_RemoteLockSet` (since 1.2.0,
+the owner's decision: 2FA without them is never asked for), and
 `_EYR_2FAenabled`, `_EYR_2FASecret`, `_EYR_2FAtotp`. It does NOT touch
 `pin` (rotation script's job), passwords, user_names, provider_nos, or
 anything in the `provider` table. When adding features, resist the
@@ -57,8 +59,8 @@ filter.
 ### DB user
 Dedicated `tfa_admin@localhost` with narrowly-scoped grants (see
 `sql/01_create_tfa_admin.sql`): SELECT on the provider columns needed
-for search/display; SELECT + UPDATE on the three `_EYR_2FA*` columns
-only. No update rights on anything else in the `security` table.
+for search/display; SELECT + UPDATE on the three `_EYR_2FA*` columns and
+the two PIN check marks only. No update rights on anything else in the `security` table.
 
 ### Multi-account update
 All of a Person's security rows are updated in a **single transaction**
@@ -98,6 +100,21 @@ prompt and requires an explicit `y` (default is `N`). Same code path
 otherwise. The remote copy (WebDAV upload, or the legacy Nextcloud
 mount) is the intended recovery-copy channel for "user lost their
 phone" cases — the tool isn't needed for that.
+
+### High IDs (`--allow-high-ids`)
+The switch lifts the upper bound of the provider ID filter for accounts
+at or above 100000. Such an account is **always its own Person**, with
+`practitioner_no` blanked: support and test accounts can carry a real
+doctor's `practitionerNo`, and grouping them would give both the same
+secret. The practitionerNo fetch keeps the normal upper bound even when
+the switch is on.
+
+### PIN check marks
+Turned on in the same transaction as the secret and read back before the
+commit. `missing_pin_lock_grant()` checks the DB user's rights right after
+connecting, so a missing grant stops the run before anything is generated
+or sent. With `--if-enabled skip` nothing is changed; cleared check marks
+are only reported.
 
 ## Technical constraints (things that will bite you)
 
@@ -160,6 +177,7 @@ oscar-2fa-provision/
 ├── term.py                         # ANSI colors, TTY-aware print helpers
 ├── templates/instructions.html     # single-page HTML/CSS, both PDF and email body
 ├── sql/01_create_tfa_admin.sql     # narrow-scope DB user grants
+├── sql/02_grant_pin_locks.sql      # one-time extra grant when upgrading to 1.2.0
 ├── docs/sample_output.pdf          # sample rendered PDF
 ├── ssh/, assets/                   # empty placeholder dirs with .gitkeep
 ├── output/                         # generated PDFs go here (gitignored)
@@ -228,7 +246,7 @@ new runtime file, add it to the copy list in `install.sh` too.
 ## When making changes
 
 1. Read the relevant section of this file first.
-2. Preserve the scope discipline — three columns on `security`, nothing
+2. Preserve the scope discipline — the five columns on `security`, nothing
    else.
 3. Preserve the person-grouping rule — practitionerNo groups only when
    non-empty and shared; standalones never collapse.

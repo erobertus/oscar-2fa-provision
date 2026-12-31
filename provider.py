@@ -13,6 +13,11 @@ Grouping rule:
       `practitionerNo` is blank/NULL), each provider row is its own
       Person — even if multiple such rows happen to have the same
       blank practitionerNo.
+    - Provider rows at or above PROVIDER_NO_MAX are left out unless the
+      caller passes `allow_high_ids`. Even then they are always their own
+      Person and never join a practitionerNo group: support and test
+      accounts often carry a real doctor's practitionerNo, and grouping
+      them would hand that doctor's secret to somebody else.
 """
 
 from __future__ import annotations
@@ -22,6 +27,7 @@ from dataclasses import dataclass, field
 from typing import Dict, List, Optional
 
 from sql_const import (
+    PROVIDER_NO_HARD_MAX,
     PROVIDER_NO_MAX,
     PROVIDER_NO_MIN,
     SQL_FETCH_BY_PRACTITIONER,
@@ -42,6 +48,12 @@ class Account:
     is_2fa_enabled: bool
     current_secret: str    # may be empty
     current_algorithm: str # may be empty
+    pin_local: bool        # b_LocalLockSet: OSCAR asks for the PIN on the LAN
+    pin_remote: bool       # b_RemoteLockSet: same, from outside
+
+    @property
+    def pin_locks_on(self) -> bool:
+        return self.pin_local and self.pin_remote
 
 
 @dataclass
@@ -95,6 +107,9 @@ class Person:
     def any_2fa_enabled(self) -> bool:
         return any(a.is_2fa_enabled for a in self.accounts)
 
+    def accounts_without_pin_locks(self) -> List[Account]:
+        return [a for a in self.accounts if not a.pin_locks_on]
+
     def has_email(self) -> bool:
         return bool(self.email and "@" in self.email)
 
@@ -102,7 +117,17 @@ class Person:
 # ---------------------------------------------------------------------------
 # Search
 # ---------------------------------------------------------------------------
-def search_by_lastname(connection, last_name_query: str) -> List[Person]:
+def is_high_id(provider_no) -> bool:
+    """True when provider_no is at or above the normal upper bound."""
+    try:
+        return int(provider_no) >= PROVIDER_NO_MAX
+    except (TypeError, ValueError):
+        return False
+
+
+def search_by_lastname(
+    connection, last_name_query: str, *, allow_high_ids: bool = False
+) -> List[Person]:
     """Search providers by last-name substring; return a list of Persons.
 
     Active providers whose last name contains `last_name_query` are
@@ -113,7 +138,9 @@ def search_by_lastname(connection, last_name_query: str) -> List[Person]:
         - everyone else — PAs, NPs, single-office doctors, or any rows
           with a blank practitionerNo — is treated as a standalone
           Person, one per provider row, never collapsed even if two
-          standalone rows happen to share a blank practitionerNo.
+          standalone rows happen to share a blank practitionerNo;
+        - with `allow_high_ids`, rows at or above PROVIDER_NO_MAX are
+          included too, always as standalone Persons.
 
     People with no matching security row are dropped — there's nothing
     we could update for them.
@@ -121,7 +148,11 @@ def search_by_lastname(connection, last_name_query: str) -> List[Person]:
     cur = connection.cursor(buffered=True)
     cur.execute(
         SQL_SEARCH_BY_LASTNAME,
-        (f"%{last_name_query}%", PROVIDER_NO_MIN, PROVIDER_NO_MAX),
+        (
+            f"%{last_name_query}%",
+            PROVIDER_NO_MIN,
+            _upper_bound(allow_high_ids),
+        ),
     )
     raw_rows = list(cur)
     cur.close()
@@ -136,7 +167,7 @@ def search_by_lastname(connection, last_name_query: str) -> List[Person]:
     standalones: List[tuple] = []
     for row in raw_rows:
         prac = row[5] or ""
-        if prac:
+        if prac and not is_high_id(row[0]):
             by_prac[prac].append(row)
         else:
             standalones.append(row)
@@ -156,7 +187,9 @@ def search_by_lastname(connection, last_name_query: str) -> List[Person]:
     # Pure standalones — fetch each by provider_no.
     for row in standalones:
         provider_no = row[0]
-        person = _fetch_person_by_provider(connection, str(provider_no))
+        person = _fetch_person_by_provider(
+            connection, str(provider_no), allow_high_ids=allow_high_ids
+        )
         if person is not None:
             people.append(person)
 
@@ -167,18 +200,24 @@ def search_by_lastname(connection, last_name_query: str) -> List[Person]:
     return people
 
 
-def find_by_provider_no(connection, provider_no: str) -> Optional[Person]:
+def find_by_provider_no(
+    connection, provider_no: str, *, allow_high_ids: bool = False
+) -> Optional[Person]:
     """Resolve a provider_no directly to a Person, skipping the search step.
 
     Used for non-interactive invocation (``--provider-no``). The normal
     grouping rule still applies: when the matched row carries a non-empty
     practitionerNo, the full multi-office Person is hydrated so every
     sibling account receives the same secret. The provider-ID range
-    filter and the active-status check apply exactly as in search.
+    filter and the active-status check apply exactly as in search. With
+    ``allow_high_ids`` a provider_no at or above PROVIDER_NO_MAX is
+    accepted and returned on its own, never with its practitionerNo group.
 
     Returns None when no active in-range provider matches.
     """
-    person = _fetch_person_by_provider(connection, provider_no)
+    person = _fetch_person_by_provider(
+        connection, provider_no, allow_high_ids=allow_high_ids
+    )
     if person is None:
         return None
     if person.practitioner_no:
@@ -193,10 +232,17 @@ def find_by_provider_no(connection, provider_no: str) -> Optional[Person]:
 # ---------------------------------------------------------------------------
 # Hydration
 # ---------------------------------------------------------------------------
+def _upper_bound(allow_high_ids: bool) -> int:
+    return PROVIDER_NO_HARD_MAX if allow_high_ids else PROVIDER_NO_MAX
+
+
 def _fetch_person_by_practitioner(
     connection, practitioner_no: str
 ) -> Optional[Person]:
-    """Hydrate a Person from the DB by practitionerNo (1..N accounts)."""
+    """Hydrate a Person from the DB by practitionerNo (1..N accounts).
+
+    Always uses the normal upper bound: high IDs never join a group.
+    """
     cur = connection.cursor(buffered=True)
     cur.execute(
         SQL_FETCH_BY_PRACTITIONER,
@@ -207,16 +253,23 @@ def _fetch_person_by_practitioner(
     return _build_person_from_rows(rows)
 
 
-def _fetch_person_by_provider(connection, provider_no: str) -> Optional[Person]:
+def _fetch_person_by_provider(
+    connection, provider_no: str, *, allow_high_ids: bool = False
+) -> Optional[Person]:
     """Hydrate a single-account Person from the DB by provider_no."""
     cur = connection.cursor(buffered=True)
     cur.execute(
         SQL_FETCH_BY_PROVIDER,
-        (provider_no, PROVIDER_NO_MIN, PROVIDER_NO_MAX),
+        (provider_no, PROVIDER_NO_MIN, _upper_bound(allow_high_ids)),
     )
     rows = list(cur)
     cur.close()
-    return _build_person_from_rows(rows)
+    person = _build_person_from_rows(rows)
+    if person is not None and is_high_id(provider_no):
+        # Identify by provider_no only. The practitionerNo may belong to
+        # someone else, and it drives grouping, log IDs and file names.
+        person.practitioner_no = ""
+    return person
 
 
 def _build_person_from_rows(rows: List[tuple]) -> Optional[Person]:
@@ -239,6 +292,8 @@ def _build_person_from_rows(rows: List[tuple]) -> Optional[Person]:
             enabled_bit,
             secret,
             totp_alg,
+            local_lock,
+            remote_lock,
         ) = row
 
         # Skip provider rows with no matching security row.
@@ -268,6 +323,8 @@ def _build_person_from_rows(rows: List[tuple]) -> Optional[Person]:
                 is_2fa_enabled=enabled,
                 current_secret=secret or "",
                 current_algorithm=totp_alg or "",
+                pin_local=local_lock == 1,
+                pin_remote=remote_lock == 1,
             )
         )
 

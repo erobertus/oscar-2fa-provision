@@ -5,7 +5,8 @@ Workflow:
     2. Show matching person(s); prompt to pick one if multiple.
     3. Show their account(s) and current 2FA status; confirm before writing.
     4. Generate a fresh secret and update all of their security rows in
-       a single transaction.
+       a single transaction, turning on OSCAR's PIN check marks where they
+       are cleared (without them the code is never asked for).
     5. Render the instruction document (HTML + PDF).
     6. Email the user (if their address is on file) and copy the PDF to
        Nextcloud (if a directory is configured).
@@ -24,24 +25,38 @@ import os
 import sys
 import uuid
 from pathlib import Path
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 import db_config as cfg
 import term
 from audit import write_event
-from db_connection import connect_to_database
+from db_connection import connect_to_database, missing_pin_lock_grant
 from distribute import save_pdf, send_email, upload_webdav
 from document import DocumentContext, render_html, render_pdf_bytes, render_plain_text
-from provider import Person, find_by_provider_no, search_by_lastname
+from provider import (
+    Account,
+    Person,
+    find_by_provider_no,
+    is_high_id,
+    search_by_lastname,
+)
 from qr import render_qr_png_bytes
-from sql_const import BEGIN_TRAN, COMMIT_TRAN, ROLLBACK_TRAN, SQL_UPDATE_2FA
+from sql_const import (
+    BEGIN_TRAN,
+    COMMIT_TRAN,
+    PROVIDER_NO_MAX,
+    ROLLBACK_TRAN,
+    SQL_CHECK_PIN_LOCKS,
+    SQL_ENABLE_PIN_LOCKS,
+    SQL_UPDATE_2FA,
+)
 from totp import build_otpauth_uri, generate_secret
 
 
 # Semantic version. The provider-onboarding orchestrator feature-detects
 # the non-interactive flags via --version, so bump this whenever the CLI
 # surface or an exit code changes.
-__version__ = "1.1.0"
+__version__ = "1.2.0"
 
 # Exit codes — documented in --help and README, relied on by the bash
 # caller (provider-onboarding phase 6). Keep stable.
@@ -97,7 +112,9 @@ def _pick_one(prompt: str, options: List[str]) -> int:
 # ---------------------------------------------------------------------------
 # Search → pick → confirm
 # ---------------------------------------------------------------------------
-def search_and_select(connection) -> Optional[Person]:
+def search_and_select(
+    connection, allow_high_ids: bool = False
+) -> Optional[Person]:
     """Run the interactive search loop until the user picks a Person or quits."""
     while True:
         query = input(
@@ -106,7 +123,9 @@ def search_and_select(connection) -> Optional[Person]:
         if not query:
             return None
 
-        people = search_by_lastname(connection, query)
+        people = search_by_lastname(
+            connection, query, allow_high_ids=allow_high_ids
+        )
         if not people:
             term.say_warn(f"  No active users found matching '{query}'.")
             continue
@@ -139,6 +158,17 @@ def search_and_select(connection) -> Optional[Person]:
         return people[idx]
 
 
+def _pin_status(account: Account) -> str:
+    """'on', 'off', or which of the two PIN check marks is the only one set."""
+    if account.pin_locks_on:
+        return "on"
+    if account.pin_local:
+        return "local"
+    if account.pin_remote:
+        return "remote"
+    return "off"
+
+
 def show_person(person: Person) -> None:
     """Print a summary of the person and all their accounts."""
     term.hr()
@@ -155,10 +185,11 @@ def show_person(person: Person) -> None:
     # padding would inflate the f-string width with invisible escape
     # characters and misalign columns.
     h_2fa = f"{'2FA':<5}"
+    h_pin = f"{'PIN':<7}"
     h_user = f"{'Username':<14}"
     h_name = f"{'Display name':<18}"
     print(
-        f"    {term.bold(h_2fa)} {term.bold(h_user)}  "
+        f"    {term.bold(h_2fa)} {term.bold(h_pin)} {term.bold(h_user)}  "
         f"{term.bold(h_name)} {term.bold('Office')}"
     )
     term.hr()
@@ -168,8 +199,10 @@ def show_person(person: Person) -> None:
             status = term.green(status_padded)
         else:
             status = term.dim(status_padded)
+        pin_padded = f"{_pin_status(a):<7}"
+        pin = term.green(pin_padded) if a.pin_locks_on else term.yellow(pin_padded)
         team = term.dim(f"({a.team})") if a.team else ""
-        print(f"    {status} {a.user_name:<14}  {a.first_name:<18} {team}")
+        print(f"    {status} {pin} {a.user_name:<14}  {a.first_name:<18} {team}")
     term.hr()
 
 
@@ -178,11 +211,19 @@ def show_person(person: Person) -> None:
 # ---------------------------------------------------------------------------
 def update_2fa_for_person(
     connection, person: Person, secret: str, algorithm: str
-) -> int:
-    """Update all of `person`'s security rows in a single transaction."""
+) -> Tuple[int, int]:
+    """Update all of `person`'s security rows in a single transaction.
+
+    Also turns on both PIN check marks wherever one is cleared, and reads
+    them back before committing: 2FA without them would look enabled while
+    OSCAR never asks for the code.
+
+    Returns (accounts updated, accounts whose PIN check marks were turned on).
+    """
     cur = connection.cursor(buffered=True)
     autocommit_was = connection.autocommit
     connection.autocommit = False
+    pin_enabled = 0
 
     try:
         cur.execute(BEGIN_TRAN)
@@ -190,8 +231,16 @@ def update_2fa_for_person(
             cur.execute(
                 SQL_UPDATE_2FA, (secret, algorithm, account.security_no)
             )
+            cur.execute(SQL_ENABLE_PIN_LOCKS, (account.security_no,))
+            pin_enabled += cur.rowcount
+            cur.execute(SQL_CHECK_PIN_LOCKS, (account.security_no,))
+            if cur.fetchone() != (1, 1):
+                raise RuntimeError(
+                    f"PIN check marks did not take effect for "
+                    f"{account.user_name}; nothing was changed."
+                )
         cur.execute(COMMIT_TRAN)
-        return len(person.accounts)
+        return len(person.accounts), pin_enabled
     except Exception:
         try:
             cur.execute(ROLLBACK_TRAN)
@@ -270,7 +319,12 @@ def build_documents(person: Person, secret: str):
 # Machine-readable summary (for the provider-onboarding orchestrator)
 # ---------------------------------------------------------------------------
 def write_summary_file(
-    path: str, updated: int, email_sent_to: str, webdav_copy: str, dry_run: bool
+    path: str,
+    updated: int,
+    pin_enabled: int,
+    email_sent_to: str,
+    webdav_copy: str,
+    dry_run: bool,
 ) -> None:
     """Append shell-sourceable KEY=VALUE lines describing the outcome.
 
@@ -283,6 +337,7 @@ def write_summary_file(
 
     lines = [
         f"TFA_UPDATED_ROWS={updated}",
+        f"TFA_PIN_LOCKS_ENABLED={pin_enabled}",
         f"TFA_EMAIL_SENT_TO={_q(email_sent_to)}",
         f"TFA_WEBDAV_COPY={_q(webdav_copy)}",
         f"TFA_DRY_RUN={1 if dry_run else 0}",
@@ -331,6 +386,16 @@ def main() -> int:
             "Skip the interactive search and select the person owning this "
             "provider_no (multi-office practitionerNo grouping still "
             "applies). Exits 4 if no active provider matches."
+        ),
+    )
+    parser.add_argument(
+        "--allow-high-ids",
+        action="store_true",
+        help=(
+            f"Also accept provider_no {PROVIDER_NO_MAX} and above (support, "
+            "test and migrated accounts), which are left out by default. "
+            "Such an account is always set up on its own, even when it "
+            "shares a practitionerNo with someone else."
         ),
     )
     parser.add_argument(
@@ -394,9 +459,31 @@ def main() -> int:
         return EXIT_DB_FAILURE
 
     try:
+        # The PIN check marks are part of every provisioning, so find out
+        # about missing DB rights before anything is generated or sent.
+        grant = missing_pin_lock_grant(connection)
+        if grant is not None:
+            term.say_err(
+                "The database user may not read or set OSCAR's PIN check "
+                "marks. Nothing was changed."
+            )
+            term.say_err("Run this once as a DB administrator, then try again:")
+            print(grant)
+            return EXIT_REFUSED
+
         # Step 1: select — directly by --provider-no, or interactively.
         if args.provider_no is not None:
-            person = find_by_provider_no(connection, str(args.provider_no))
+            if is_high_id(args.provider_no) and not args.allow_high_ids:
+                term.say_err(
+                    f"provider_no {args.provider_no} is {PROVIDER_NO_MAX} or "
+                    f"above. Add --allow-high-ids to set it up."
+                )
+                return EXIT_NOT_FOUND
+            person = find_by_provider_no(
+                connection,
+                str(args.provider_no),
+                allow_high_ids=args.allow_high_ids,
+            )
             if person is None:
                 term.say_err(
                     f"No active provider matches provider_no "
@@ -405,7 +492,9 @@ def main() -> int:
                 )
                 return EXIT_NOT_FOUND
         else:
-            person = search_and_select(connection)
+            person = search_and_select(
+                connection, allow_high_ids=args.allow_high_ids
+            )
             if person is None:
                 term.say_dim("Cancelled.")
                 return EXIT_CANCELLED
@@ -420,6 +509,14 @@ def main() -> int:
                 "  2FA is already enabled for this person — skipping "
                 "(--if-enabled skip). Nothing changed."
             )
+            if person.accounts_without_pin_locks():
+                term.say_warn(
+                    "  WARNING: a PIN check mark is cleared on: "
+                    + ", ".join(
+                        a.user_name for a in person.accounts_without_pin_locks()
+                    )
+                    + ". OSCAR may not ask for the code there."
+                )
             return EXIT_SKIPPED
 
         # Which delivery channels can carry the instruction document?
@@ -507,11 +604,24 @@ def main() -> int:
         if args.dry_run:
             term.say_warn("  DRY-RUN: skipping DB update and email.")
             updated = 0
+            pin_enabled = 0
+            to_enable = person.accounts_without_pin_locks()
+            if to_enable:
+                term.say_dim(
+                    "  Would turn on the PIN check marks for: "
+                    + ", ".join(a.user_name for a in to_enable)
+                )
         else:
-            updated = update_2fa_for_person(
+            updated, pin_enabled = update_2fa_for_person(
                 connection, person, secret, cfg.TOTP_ALGORITHM
             )
             term.say_ok(f"  Updated {updated} security row(s).")
+            if pin_enabled:
+                term.say_ok(
+                    f"  PIN check marks turned on for {pin_enabled} account(s)."
+                )
+            else:
+                term.say_dim("  PIN check marks were already on.")
 
         # Step 6a: email
         email_destination = ""
@@ -597,6 +707,7 @@ def main() -> int:
             email_sent_to=email_destination,
             nextcloud_copy=remote_copies,
             dry_run=args.dry_run,
+            notes=f"pin_locks_enabled={pin_enabled}" if pin_enabled else "",
         )
 
         # Step 8: machine-readable summary for the orchestrator (optional).
@@ -605,6 +716,7 @@ def main() -> int:
                 write_summary_file(
                     args.summary_file,
                     updated=updated,
+                    pin_enabled=pin_enabled,
                     email_sent_to=email_destination,
                     webdav_copy=webdav_dest,
                     dry_run=args.dry_run,
